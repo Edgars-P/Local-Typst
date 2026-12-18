@@ -1,0 +1,203 @@
+/// <reference lib="webworker" />
+import init, { Compiler } from './pkg/typst_wasm.js';
+import wasmUrl from './pkg/typst_wasm_bg.wasm?url';
+import type { CompileResponse, Diagnostic, InspectHit, JumpTarget, PageGeometry, PageInfo, WorkerRequest, WorkerResponse } from './protocol';
+import { DEVTOOLS_MODULE, DEVTOOLS_PREFIX, devtoolsModule } from './devtools-prelude';
+
+let compiler: Compiler | null = null;
+const files = new Map<string, Uint8Array>();
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+/** the main file currently mapped with the devtools prefix (if any) */
+let instrumented: { main: string; outlines: boolean } | null = null;
+const SHIFT = DEVTOOLS_PREFIX.length; // ASCII → same in UTF-16 and UTF-8
+let lastHashes: string[] = [];
+
+/** synchronous package download (allowed in workers) */
+function fetchPackage(namespace: string, name: string, version: string): Uint8Array | null {
+	if (namespace !== 'preview') return null;
+	try {
+		const xhr = new XMLHttpRequest();
+		xhr.open('GET', `https://packages.typst.org/preview/${name}-${version}.tar.gz`, false);
+		xhr.responseType = 'arraybuffer';
+		xhr.send();
+		return xhr.status === 200 ? new Uint8Array(xhr.response as ArrayBuffer) : null;
+	} catch {
+		return null;
+	}
+}
+
+function mapFile(path: string) {
+	const data = files.get(path);
+	if (!data || !compiler) return;
+	if (instrumented && instrumented.main === path) {
+		compiler.map_file(path, enc.encode(DEVTOOLS_PREFIX + dec.decode(data)));
+	} else {
+		compiler.map_file(path, data);
+	}
+}
+
+function setInstrumentation(main: string, devtools: { enabled: boolean; outlines: boolean }) {
+	const want = devtools.enabled || devtools.outlines ? { main, outlines: devtools.outlines } : null;
+	if (JSON.stringify(want) === JSON.stringify(instrumented)) return;
+	const prev = instrumented;
+	instrumented = want;
+	if (prev) mapFile(prev.main);
+	if (want) {
+		compiler!.map_file(DEVTOOLS_MODULE, enc.encode(devtoolsModule(want.outlines)));
+		mapFile(want.main);
+	}
+}
+
+const shiftOf = (path: string) => (instrumented && instrumented.main === path ? SHIFT : 0);
+
+function fixLineCol<T extends { path: string; line: number; col: number; package?: string | null }>(l: T): T {
+	if (!l.package && l.line === 0) l.col = Math.max(0, l.col - shiftOf(l.path));
+	return l;
+}
+
+function fixDiag(d: Diagnostic): Diagnostic {
+	const s = shiftOf(d.path);
+	if (!s || d.package) return d;
+	const m = /^(\d+):(\d+)-(\d+):(\d+)$/.exec(d.range);
+	if (!m) return d;
+	let [sl, sc, el, ec] = m.slice(1).map(Number);
+	if (sl === 0) sc = Math.max(0, sc - s);
+	if (el === 0) ec = Math.max(0, ec - s);
+	return { ...d, range: `${sl}:${sc}-${el}:${ec}` };
+}
+
+function compile(main: string, devtools: { enabled: boolean; outlines: boolean }): CompileResponse {
+	const c = compiler!;
+	const t0 = performance.now();
+	setInstrumentation(main, devtools);
+	const out = JSON.parse(c.compile(main, devtools.enabled ? '__typst_local_page' : undefined)) as {
+		ok: boolean;
+		diagnostics: Diagnostic[];
+		pages: [number, number][];
+		meta: PageGeometry[];
+	};
+	const diagnostics = out.diagnostics.map(fixDiag);
+	if (!out.ok) return { ok: false, diagnostics, pages: [], svgs: {}, geometry: [], ms: performance.now() - t0 };
+	const pages: PageInfo[] = [];
+	const svgs: Record<number, string> = {};
+	out.pages.forEach(([width, height], i) => {
+		const hash = c.page_hash(i) ?? String(Math.random());
+		pages.push({ width, height, hash });
+		if (lastHashes[i] !== hash) svgs[i] = c.svg(i) ?? '';
+	});
+	lastHashes = pages.map((p) => p.hash);
+	return { ok: true, diagnostics, pages, svgs, geometry: out.meta ?? [], ms: performance.now() - t0 };
+}
+
+function handle(req: WorkerRequest): unknown {
+	if (req.kind === 'init') return null;
+	const c = compiler!;
+	switch (req.kind) {
+		case 'files':
+			if (req.reset) {
+				files.clear();
+				c.reset_files();
+				lastHashes = [];
+				if (instrumented) c.map_file(DEVTOOLS_MODULE, enc.encode(devtoolsModule(instrumented.outlines)));
+			}
+			for (const p of req.removed) {
+				files.delete(p);
+				c.unmap_file(p);
+			}
+			for (const [p, d] of req.files) {
+				files.set(p, d);
+				mapFile(p);
+			}
+			return true;
+		case 'compile':
+			return compile(req.main, req.devtools);
+		case 'pdf': {
+			// export without instrumentation, then force a fresh render next time
+			const prev = instrumented;
+			setInstrumentation(req.main, { enabled: false, outlines: false });
+			const r = JSON.parse(c.compile(req.main, undefined)) as { ok: boolean; diagnostics: Diagnostic[] };
+			if (!r.ok) throw new Error(r.diagnostics.find((d) => d.severity === 'error')?.message ?? 'compilation failed');
+			const pdf = c.pdf();
+			if (prev) setInstrumentation(prev.main, { enabled: true, outlines: prev.outlines });
+			lastHashes = [];
+			return pdf;
+		}
+		case 'jump': {
+			const j = JSON.parse(c.jump_from_click(req.page, req.x, req.y)) as JumpTarget | null;
+			if (j?.kind === 'file') fixLineCol(j);
+			return j;
+		}
+		case 'cursor':
+			return JSON.parse(c.jump_from_cursor(req.path, req.offset + shiftOf(req.path))) as [number, number, number, number][];
+		case 'complete': {
+			const s = shiftOf(req.path);
+			const r = JSON.parse(c.autocomplete(req.path, req.offset + s, req.explicit));
+			if (r) r.from -= s;
+			return r;
+		}
+		case 'tooltip':
+			return c.tooltip(req.path, req.offset + shiftOf(req.path)) ?? null;
+		case 'inspect': {
+			const hits = JSON.parse(c.inspect(req.page, req.x, req.y)) as InspectHit[];
+			for (const h of hits) if (h.loc) fixLineCol(h.loc);
+			return hits;
+		}
+	}
+}
+
+// Typst's default fonts are served as static files (public/fonts) instead of being
+// embedded in the WASM, which keeps the binary under hosting per-file size limits.
+const BASE_FONTS = [
+	'LibertinusSerif-Regular.otf', 'LibertinusSerif-Bold.otf', 'LibertinusSerif-Italic.otf',
+	'LibertinusSerif-BoldItalic.otf', 'LibertinusSerif-Semibold.otf', 'LibertinusSerif-SemiboldItalic.otf',
+	'NewCMMath-Bold.otf', 'NewCMMath-Book.otf', 'NewCMMath-Regular.otf',
+	'NewCM10-Regular.otf', 'NewCM10-Bold.otf', 'NewCM10-Italic.otf', 'NewCM10-BoldItalic.otf',
+	'DejaVuSansMono-Bold.ttf', 'DejaVuSansMono-BoldOblique.ttf', 'DejaVuSansMono-Oblique.ttf', 'DejaVuSansMono.ttf',
+];
+let baseFonts: Promise<(Uint8Array | null)[]> | null = null;
+function loadBaseFonts() {
+	baseFonts ??= Promise.all(
+		BASE_FONTS.map((f) =>
+			fetch(new URL(`${import.meta.env.BASE_URL}fonts/${f}`, self.location.origin))
+				.then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(`${r.status} ${f}`))))
+				.then((b) => new Uint8Array(b))
+				.catch((e) => {
+					console.warn('default font failed to load', e);
+					return null;
+				}),
+		),
+	);
+	return baseFonts;
+}
+
+async function boot(fonts: Uint8Array[]) {
+	const [, base] = await Promise.all([init({ module_or_path: wasmUrl }), loadBaseFonts()]);
+	compiler = new Compiler(fetchPackage);
+	for (const f of base) if (f) compiler.add_base_font(f);
+	for (const f of fonts) {
+		try {
+			compiler.add_font(f);
+		} catch (e) {
+			console.warn('font failed', e);
+		}
+	}
+	for (const p of files.keys()) mapFile(p);
+}
+
+let queue: Promise<unknown> = Promise.resolve();
+self.onmessage = (ev: MessageEvent<WorkerRequest>) => {
+	const req = ev.data;
+	queue = queue.then(async () => {
+		let msg: WorkerResponse;
+		try {
+			if (req.kind === 'init') await boot(req.fonts);
+			msg = { id: req.id, ok: true, result: handle(req) };
+		} catch (e) {
+			msg = { id: req.id, ok: false, error: String((e as Error)?.message ?? e) };
+		}
+		const r = (msg as { result?: unknown }).result;
+		(self as unknown as Worker).postMessage(msg, r instanceof Uint8Array ? [r.buffer] : []);
+	});
+};
