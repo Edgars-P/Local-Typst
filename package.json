@@ -8,6 +8,9 @@
     "build": "vite build",
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.app.json && tsc -p tsconfig.node.json",
+    "test": "vitest run",
+    "test:unit": "vitest run --project unit",
+    "test:browser": "vitest run --project browser",
     "build:wasm": "cargo build --release --target wasm32-unknown-unknown --manifest-path typst-wasm/Cargo.toml && wasm-bindgen --target web --out-dir src/lib/typst/pkg --out-name typst_wasm typst-wasm/target/wasm32-unknown-unknown/release/typst_wasm.wasm",
     "preview:worker": "pnpm build && wrangler dev",
     "deploy": "pnpm build && wrangler deploy"
@@ -20,12 +23,14 @@
     "@types/node": "^26.6.12",
     "mode-watcher": "^1.1.0",
     "paneforge": "^1.0.2",
+    "puppeteer-core": "^26.3.0",
     "svelte": "^5.61.0",
     "svelte-check": "^4.8.0",
     "svelte-sonner": "^1.2.3",
     "tailwindcss": "^4.3.5",
     "typescript": "~6.0.3",
     "vite": "^8.4.3",
+    "vitest": "^5.1.2",
     "wrangler": "^4.175.0"
   },
   "dependencies": {
@@ -38,6 +43,7 @@
     "@codemirror/view": "^6.44.3",
     "@fontsource/ibm-plex-mono": "^5.3.2",
     "@fontsource/ibm-plex-sans": "^5.3.1",
+    "@lezer/common": "^1.5.7",
     "@lezer/highlight": "^1.2.5",
     "@lucide/svelte": "^1.94.0",
     "bits-ui": "^2.24.1",

@@ -89,6 +89,15 @@ export class Compiler {
         }
     }
     /**
+     * Age the memoization cache, dropping results that went unused for `max_age`
+     * compilations (0 clears it). Without this the cache grows with every edit, which
+     * leaks memory and makes each lookup, and so each compilation, slower.
+     * @param {number} max_age
+     */
+    evict(max_age) {
+        wasm.compiler_evict(this.__wbg_ptr, max_age);
+    }
+    /**
      * @returns {string[]}
      */
     font_families() {
@@ -245,6 +254,15 @@ export class Compiler {
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
         }
+    }
+    /**
+     * Make sure that `bytes` of contiguous memory are free. The allocator grows the WASM
+     * memory in tiny steps, each of which is slow: a compilation that has to grow it that
+     * way takes several times longer than one that finds the memory ready.
+     * @param {number} bytes
+     */
+    reserve(bytes) {
+        wasm.compiler_reserve(this.__wbg_ptr, bytes);
     }
     reset_files() {
         wasm.compiler_reset_files(this.__wbg_ptr);

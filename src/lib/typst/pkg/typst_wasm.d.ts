@@ -22,6 +22,12 @@ export class Compiler {
      * `meta` holds the values of `metadata` elements labelled `meta_label`.
      */
     compile(main: string, meta_label?: string | null): string;
+    /**
+     * Age the memoization cache, dropping results that went unused for `max_age`
+     * compilations (0 clears it). Without this the cache grows with every edit, which
+     * leaks memory and makes each lookup, and so each compilation, slower.
+     */
+    evict(max_age: number): void;
     font_families(): string[];
     /**
      * Layout inspector: everything under (x, y) on `page`, outermost first. JSON array.
@@ -50,6 +56,12 @@ export class Compiler {
      */
     page_hash(page: number): string | undefined;
     pdf(): Uint8Array;
+    /**
+     * Make sure that `bytes` of contiguous memory are free. The allocator grows the WASM
+     * memory in tiny steps, each of which is slow: a compilation that has to grow it that
+     * way takes several times longer than one that finds the memory ready.
+     */
+    reserve(bytes: number): void;
     reset_files(): void;
     /**
      * SVG of one page (0-based) of the last successful compilation.
@@ -72,6 +84,7 @@ export interface InitOutput {
     readonly compiler_autocomplete: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
     readonly compiler_clear_fonts: (a: number) => void;
     readonly compiler_compile: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
+    readonly compiler_evict: (a: number, b: number) => void;
     readonly compiler_font_families: (a: number, b: number) => void;
     readonly compiler_inspect: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly compiler_jump_from_click: (a: number, b: number, c: number, d: number, e: number) => void;
@@ -81,6 +94,7 @@ export interface InitOutput {
     readonly compiler_page_count: (a: number) => number;
     readonly compiler_page_hash: (a: number, b: number, c: number) => void;
     readonly compiler_pdf: (a: number, b: number) => void;
+    readonly compiler_reserve: (a: number, b: number) => void;
     readonly compiler_reset_files: (a: number) => void;
     readonly compiler_svg: (a: number, b: number, c: number) => void;
     readonly compiler_tooltip: (a: number, b: number, c: number, d: number, e: number) => void;

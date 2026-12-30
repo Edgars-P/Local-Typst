@@ -16,7 +16,7 @@ pnpm build
 - **Compiler** in a Web Worker. Every project file is mapped into Typst's virtual FS. `@preview/...` packages are fetched from packages.typst.org. Typst's default fonts come from the CDN; `.ttf`/`.otf` files in the folder are loaded as well.
 - **Editor**: syntax highlighting from Typst's real grammar, completions and hover tooltips from `typst-ide`, a formatting toolbar, and inline diagnostics.
 - **Preview ↔ source**: clicking a glyph in the preview puts the cursor on that exact character in the source (`typst_ide::jump_from_click`), with a ripple in both panes. Moving the editor cursor shows a blinking caret at the matching glyph in the preview and scrolls it into view.
-- **Preview**: a separate SVG for each page, zoom (Ctrl+wheel), fit width or page, and export to PDF or SVG (download it, or write the PDF into the folder).
+- **Preview**: a separate SVG for each page (only pages near the viewport are rendered), zoom (Ctrl+wheel), fit width or page, and export to PDF or SVG (download it, or write the PDF into the folder).
 - **Sample project**, stored in the browser's private storage (OPFS), so you can try it without picking a folder.
 
 ## Layout devtools (preview toolbar)
@@ -28,6 +28,19 @@ pnpm build
 | Grid | Draws a measurement grid; the step is set in Settings. |
 
 The prelude goes on the *first line* of the main file, so line numbers don't change; diagnostic columns on line 1 are adjusted to match. The prelude is only used when *Margins* or *Outlines* is on. PDF export never includes it.
+
+## Staying responsive in long documents
+- **Parsing** (`src/lib/editor/incremental-parser.ts`): the document is split at top-level paragraph breaks. An edit re-parses only the text around it, and long parses yield to the UI.
+- **Edits** go to the compiler in batches, right before a compile or query that needs them. Compiles start after a short pause in typing, and regularly during continuous typing; both intervals adapt to how long the document takes.
+- **Compiler memory**: after each compile the worker drops cached results that the compile didn't use (`evict`) and reserves memory for the next one in a single step (`reserve`). Without the first, every edit makes the next compile slower; without the second, growing the WASM memory dominates compile time.
+- **Preview**: the worker renders just the pages on screen and a few around them. Pages are shown as images, so their glyphs aren't part of the app's DOM.
+
+## Tests
+```sh
+pnpm test:unit      # parser and buffers
+pnpm test:browser   # the real app in headless Chrome or Edge (set BROWSER_PATH if it is not found)
+pnpm test           # both
+```
 
 ## Layout
 - `src/lib/typst/`: the compiler worker, its RPC client, the SVG renderer, and the devtools prelude

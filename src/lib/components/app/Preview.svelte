@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { untrack } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import { app } from '$lib/state/app.svelte';
 	import { fmt, ptToMm, contentOffsets, hitLabel, type Selection } from '$lib/preview/pages';
 	import DevtoolsPanel from './DevtoolsPanel.svelte';
@@ -8,6 +8,7 @@
 	let cw = $state(800);
 	let ch = $state(600);
 	const PAD = 24;
+	const GAP = 24;
 
 	const pages = $derived(app.docPages);
 	const maxW = $derived(Math.max(1, ...pages.map((p) => p.width)));
@@ -24,6 +25,46 @@
 		if (app.settings.fit && pages.length) app.settings.zoom = Math.round(((scale * 3) / 4) * 100) / 100;
 	});
 
+	// ---- only pages near the viewport get their contents rendered
+	let scrollTop = $state(0);
+	/** top edge of every page (and the end of the last), in px of scrolled content */
+	const tops = $derived.by(() => {
+		const out = [PAD];
+		for (const p of pages) out.push(out[out.length - 1] + p.height * scale + GAP);
+		return out;
+	});
+	/** index of the page at content position y, clamped */
+	function pageAt(y: number, tops: number[]) {
+		let lo = 0;
+		let hi = Math.max(0, tops.length - 2);
+		while (lo < hi) {
+			const mid = (lo + hi + 1) >> 1;
+			if (tops[mid] <= y) lo = mid;
+			else hi = mid - 1;
+		}
+		return lo;
+	}
+	const first = $derived(pageAt(scrollTop - ch * 0.75, tops));
+	const last = $derived(pages.length ? pageAt(scrollTop + ch * 1.75, tops) : -1);
+	$effect(() => {
+		const [a, b] = [first, last];
+		untrack(() => app.setVisiblePages(a, b));
+	});
+	onDestroy(() => app.setVisiblePages(0, -1));
+
+	// keep the same spot in view when the zoom level changes
+	let laidOut = { scale: 0, tops: [PAD] };
+	$effect(() => {
+		const now = { scale, tops };
+		const prev = laidOut;
+		laidOut = now;
+		if (!prev.scale || prev.scale === now.scale || prev.tops.length !== now.tops.length) return;
+		const y = untrack(() => scrollTop);
+		if (y <= PAD) return;
+		const i = pageAt(y, prev.tops);
+		scroller.scrollTop = now.tops[i] + ((y - prev.tops[i]) / prev.scale) * now.scale;
+	});
+
 	let hover = $state<Selection | null>(null);
 	let selected = $state<Selection | null>(null);
 	let altKey = $state(false);
@@ -38,6 +79,36 @@
 		});
 		ro.observe(node);
 		return { destroy: () => ro.disconnect() };
+	}
+
+	/**
+	 * Show a page as an image. Inline, every glyph would be a DOM node with its own
+	 * transform, which the browser revisits on each frame of the whole app. The previous
+	 * image stays up until the new one has loaded.
+	 */
+	function svgImage(img: HTMLImageElement, svg: string) {
+		let current = '';
+		let repairedFrom = '';
+		const show = (markup: string) => {
+			if (markup === current) return;
+			current = markup;
+			const url = URL.createObjectURL(new Blob([markup], { type: 'image/svg+xml' }));
+			const old = img.src;
+			img.src = url;
+			if (old) URL.revokeObjectURL(old);
+		};
+		// not well-formed: let the lenient HTML parser repair it, once
+		img.onerror = () => {
+			const el = new DOMParser().parseFromString(current, 'text/html').querySelector('svg');
+			const repaired = el && new XMLSerializer().serializeToString(el);
+			if (!repaired || repairedFrom === current) return;
+			repairedFrom = current;
+			const url = URL.createObjectURL(new Blob([repaired], { type: 'image/svg+xml' }));
+			URL.revokeObjectURL(img.src);
+			img.src = url;
+		};
+		show(svg);
+		return { update: show, destroy: () => URL.revokeObjectURL(img.src) };
 	}
 
 	function onWheel(e: WheelEvent) {
@@ -153,7 +224,7 @@
 		}
 	});
 
-	const geom = (i: number) => app.geometry.find((p) => p.page === i + 1) ?? null;
+	const geometry = $derived(new Map(app.geometry.map((g) => [g.page, g])));
 	const showPanel = $derived(app.devtools.enabled || app.devtools.inspect || app.devtools.outlines || app.devtools.grid);
 </script>
 
@@ -198,7 +269,7 @@
 {/snippet}
 
 <div class="flex h-full min-h-0 flex-col">
-	<div bind:this={scroller} use:onResize onwheel={onWheel} class="relative min-h-0 flex-1 overflow-auto bg-preview">
+	<div bind:this={scroller} use:onResize onwheel={onWheel} onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)} class="relative min-h-0 flex-1 overflow-auto bg-preview">
 		{#if pages.length === 0}
 			<div class="text-muted-foreground flex h-full items-center justify-center text-sm">
 				{#if !app.mainPath}No main file — right-click a .typ file and choose "Set as main file".
@@ -209,7 +280,7 @@
 		{/if}
 		<div class="flex w-max min-w-full flex-col items-center gap-6" style:padding="{PAD}px">
 			{#each pages as page, i (i)}
-				{@const g = geom(i)}
+				{@const g = geometry.get(i + 1)}
 				<!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
 				<div
 					bind:this={pageEls[i]}
@@ -221,7 +292,10 @@
 					onmousedown={(e) => (downAt = { x: e.clientX, y: e.clientY })}
 					onclick={(e) => onClick(e, i)}
 				>
-					<div class="page-svg absolute inset-0">{@html page.svg}</div>
+					{#if i >= first && i <= last}
+					{@const svg = app.pageSvgs[i]?.svg}
+					{#if svg}<img class="page-svg pointer-events-none absolute inset-0 size-full max-w-none select-none" alt="Page {i + 1}" draggable="false" use:svgImage={svg} />
+					{:else if app.compilerCrashed}<p class="absolute inset-x-0 top-1/3 text-center text-sm text-neutral-500">Page unavailable: the compiler crashed on the current text.</p>{/if}
 
 					{#if app.devtools.grid}
 						<div
@@ -271,6 +345,7 @@
 					{#each clickRipples.filter((r) => r.page === i) as r (r.id)}
 						<div class="click-ripple pointer-events-none absolute" style:left="{r.x * scale}px" style:top="{r.y * scale}px"></div>
 					{/each}
+					{/if}
 				</div>
 			{/each}
 		</div>
@@ -287,12 +362,6 @@
 </div>
 
 <style>
-	.page-svg :global(svg) {
-		width: 100%;
-		height: 100%;
-		display: block;
-		overflow: visible;
-	}
 	.dt-margin { position: absolute; background: rgba(246, 178, 107, 0.32); }
 	.dt-content { position: absolute; background: rgba(111, 168, 220, 0.1); outline: 1px dashed rgba(59, 130, 246, 0.65); }
 	.dt-gutter { position: absolute; top: 0; bottom: 0; background: rgba(147, 196, 125, 0.35); }

@@ -12,6 +12,7 @@
 		rectangularSelection,
 		crosshairCursor,
 		highlightSpecialChars,
+		hoverTooltip,
 	} from '@codemirror/view';
 	import { defaultKeymap, history, historyKeymap, indentWithTab, undo, redo } from '@codemirror/commands';
 	import { searchKeymap, highlightSelectionMatches, openSearchPanel } from '@codemirror/search';
@@ -62,6 +63,7 @@
 					overflow: 'hidden',
 				},
 				'.cm-tooltip-autocomplete > ul > li[aria-selected]': { backgroundColor: 'var(--accent)', color: 'var(--accent-foreground)' },
+				'.cm-doc-tooltip': { padding: '4px 8px', maxWidth: '480px', maxHeight: '240px', overflow: 'auto', whiteSpace: 'pre-wrap', fontSize: '12px' },
 				'.cm-panels': { backgroundColor: 'var(--sidebar)', color: 'var(--foreground)', borderColor: 'var(--border)' },
 				'.cm-searchMatch': { backgroundColor: '#facc1540' },
 				'.cm-lintRange-error': { backgroundImage: 'none', textDecoration: 'underline wavy #e11d48', textUnderlineOffset: '3px' },
@@ -75,6 +77,26 @@
 	function languageFor(p: string): Extension {
 		return ext(p) === 'typ' ? typst() : [];
 	}
+
+	/** values and documentation from the compiler */
+	const docTooltip = hoverTooltip(async (view, pos) => {
+		const word = view.state.wordAt(pos);
+		if (!word || !currentPath) return null;
+		const { doc } = view.state;
+		const text = await app.tooltip(currentPath, pos);
+		if (!text || view.state.doc !== doc) return null;
+		return {
+			pos: word.from,
+			end: word.to,
+			above: true,
+			create() {
+				const dom = document.createElement('div');
+				dom.className = 'cm-doc-tooltip';
+				dom.textContent = text;
+				return { dom };
+			},
+		};
+	});
 
 	function makeState(p: string, text: string): EditorState {
 		return EditorState.create({
@@ -111,12 +133,13 @@
 					indentWithTab,
 				]),
 				languageFor(p),
+				docTooltip,
 				highlight.of(syntaxHighlighting(app.settings.dark ? typstHighlightStyleDark : typstHighlightStyle)),
 				theme.of(baseTheme(app.settings.dark)),
 				wrap.of(app.settings.lineWrap ? EditorView.lineWrapping : []),
 				fontSize.of(EditorView.theme({ '&': { fontSize: app.settings.fontSize + 'px' } })),
 				EditorView.updateListener.of((u) => {
-					if (u.docChanged && !applyingExternal && currentPath) app.edit(currentPath, u.state.doc.toString());
+					if (u.docChanged && !applyingExternal && currentPath) app.edit(currentPath, u.state.doc);
 					if (u.selectionSet || u.docChanged) {
 						const main = u.state.selection.main;
 						const head = main.head;
@@ -137,6 +160,7 @@
 		if (!st || st.doc.toString() !== text) st = makeState(p, text);
 		view.setState(st);
 		reconfigure();
+		shownDiagnostics = -1; // the stored state may carry outdated ones
 		pushDiagnostics();
 	}
 
@@ -218,6 +242,7 @@
 		requestAnimationFrame(() => requestAnimationFrame(show));
 	}
 
+	let shownDiagnostics = 0;
 	function pushDiagnostics() {
 		if (!view || !currentPath) return;
 		const diags: CmDiagnostic[] = [];
@@ -235,6 +260,8 @@
 				message: d.message + (d.hints?.length ? '\n' + d.hints.map((h) => 'hint: ' + h).join('\n') : ''),
 			});
 		}
+		if (!diags.length && !shownDiagnostics) return;
+		shownDiagnostics = diags.length;
 		view.dispatch(setDiagnostics(view.state, diags));
 	}
 

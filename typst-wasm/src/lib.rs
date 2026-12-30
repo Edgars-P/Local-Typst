@@ -634,6 +634,23 @@ impl Compiler {
         }
     }
 
+    /// Age the memoization cache, dropping results that went unused for `max_age`
+    /// compilations (0 clears it). Without this the cache grows with every edit, which
+    /// leaks memory and makes each lookup, and so each compilation, slower.
+    pub fn evict(&self, max_age: usize) {
+        comemo::evict(max_age);
+    }
+
+    /// Make sure that `bytes` of contiguous memory are free. The allocator grows the WASM
+    /// memory in tiny steps, each of which is slow: a compilation that has to grow it that
+    /// way takes several times longer than one that finds the memory ready.
+    pub fn reserve(&self, bytes: usize) {
+        let mut block: Vec<u8> = Vec::new();
+        // failing is fine: the memory limit may be close
+        let _ = block.try_reserve_exact(bytes);
+        std::hint::black_box(&mut block);
+    }
+
     pub fn page_count(&self) -> usize {
         self.doc.as_ref().map(|d| d.pages().len()).unwrap_or(0)
     }

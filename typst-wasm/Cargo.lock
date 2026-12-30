@@ -2659,6 +2659,7 @@ name = "typst-wasm"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "comemo",
  "flate2",
  "getrandom",
  "js-sys",

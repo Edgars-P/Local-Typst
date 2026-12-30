@@ -30,12 +30,18 @@ export interface PageInfo {
 	hash: string;
 }
 
+export interface PageSvg {
+	page: number;
+	hash: string;
+	svg: string;
+}
+
 export interface CompileResponse {
 	ok: boolean;
 	diagnostics: Diagnostic[];
 	pages: PageInfo[];
-	/** svg markup for pages whose hash changed since the previous response (index → svg) */
-	svgs: Record<number, string>;
+	/** svg markup of the `want`ed pages whose hash changed */
+	svgs: PageSvg[];
 	geometry: PageGeometry[];
 	ms: number;
 }
@@ -73,7 +79,10 @@ export interface CompletionResponse {
 export type WorkerRequest =
 	| { id: number; kind: 'init'; fonts: Uint8Array[] }
 	| { id: number; kind: 'files'; reset: boolean; files: [string, Uint8Array][]; removed: string[] }
-	| { id: number; kind: 'compile'; main: string; devtools: DevtoolsOptions }
+	/** `want`: pages on screen and the hash the client already shows for each */
+	| { id: number; kind: 'compile'; main: string; devtools: DevtoolsOptions; want: [page: number, hash: string | null][] }
+	/** render pages of the last successful compile */
+	| { id: number; kind: 'svg'; pages: number[] }
 	| { id: number; kind: 'pdf'; main: string }
 	| { id: number; kind: 'jump'; page: number; x: number; y: number }
 	| { id: number; kind: 'cursor'; path: string; offset: number }
@@ -83,4 +92,5 @@ export type WorkerRequest =
 
 export type WorkerResponse =
 	| { id: number; ok: true; result: unknown }
-	| { id: number; ok: false; error: string };
+	/** `fatal`: the wasm instance is unusable and the worker has to be replaced */
+	| { id: number; ok: false; error: string; fatal: boolean };

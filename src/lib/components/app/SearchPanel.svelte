@@ -14,6 +14,7 @@
 		const lq = q.toLowerCase();
 		for (const path of p.files.keys()) {
 			if (!isText(path)) continue;
+			if (q !== query || out.length >= 500) break;
 			const text = app.buffers.get(path) ?? (await p.readText(path));
 			text.split('\n').forEach((line, i) => {
 				const c = line.toLowerCase().indexOf(lq);

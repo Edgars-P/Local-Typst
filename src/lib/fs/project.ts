@@ -83,6 +83,7 @@ export class Project {
 	private pollTimer: ReturnType<typeof setInterval> | null = null;
 	private rescanTimer: ReturnType<typeof setTimeout> | null = null;
 	private scanning = false;
+	private paused = 0;
 	onChange: ((c: ChangeSet, tree: TreeNode) => void) | null = null;
 	/** paths whose next detected modification should be ignored (we wrote them) */
 	private selfWrites = new Map<string, number>();
@@ -109,12 +110,13 @@ export class Project {
 		const files = new Map<string, FileMeta>();
 		const walk = async (dir: FileSystemDirectoryHandle, prefix: string): Promise<TreeNode[]> => {
 			const nodes: TreeNode[] = [];
-			for await (const [name, h] of (dir as any).entries() as AsyncIterable<[string, FileSystemHandle]>) {
+			const visit = async (name: string, h: FileSystemHandle) => {
 				const path = `${prefix}/${name}`;
 				if (h.kind === 'directory') {
-					if (IGNORED_DIRS.has(name) || name.startsWith('.')) continue;
+					if (IGNORED_DIRS.has(name) || name.startsWith('.')) return;
 					nodes.push({ path, name, kind: 'directory', children: await walk(h as FileSystemDirectoryHandle, path) });
 				} else {
+					if (name.endsWith('.crswap')) return; // Chrome's temporary file while we write
 					try {
 						const f = await (h as FileSystemFileHandle).getFile();
 						files.set(path, { path, name, handle: h as FileSystemFileHandle, lastModified: f.lastModified, size: f.size });
@@ -123,7 +125,10 @@ export class Project {
 						/* file vanished mid-scan */
 					}
 				}
-			}
+			};
+			const pending: Promise<void>[] = [];
+			for await (const [name, h] of (dir as any).entries() as AsyncIterable<[string, FileSystemHandle]>) pending.push(visit(name, h));
+			await Promise.all(pending);
 			nodes.sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name, undefined, { numeric: true }) : a.kind === 'directory' ? -1 : 1));
 			return nodes;
 		};
@@ -142,6 +147,25 @@ export class Project {
 		const meta = this.files.get(path);
 		const handle = meta?.handle ?? (await this.fileHandle(path));
 		return new Uint8Array(await (await handle.getFile()).arrayBuffer());
+	}
+
+	/** the file differs from what the last scan or write saw */
+	async changedOnDisk(path: string): Promise<boolean> {
+		const meta = this.files.get(path);
+		if (!meta) return false;
+		try {
+			const f = await meta.handle.getFile();
+			return f.lastModified !== meta.lastModified || f.size !== meta.size;
+		} catch {
+			return false;
+		}
+	}
+
+	/** reading failed (e.g. the file was being replaced): have a later scan report it again */
+	retryLater(path: string) {
+		const meta = this.files.get(path);
+		if (meta) this.files.set(path, { ...meta, lastModified: -1 });
+		this.scheduleRescan(500);
 	}
 
 	async readText(path: string): Promise<string> {
@@ -232,6 +256,8 @@ export class Project {
 		this.observer = null;
 		if (this.pollTimer) clearInterval(this.pollTimer);
 		this.pollTimer = null;
+		if (this.rescanTimer) clearTimeout(this.rescanTimer);
+		this.rescanTimer = null;
 	}
 
 	scheduleRescan(delay: number) {
@@ -239,11 +265,23 @@ export class Project {
 		this.rescanTimer = setTimeout(() => this.rescan(), delay);
 	}
 
+	/** run a multi-step operation without reporting its intermediate states as changes */
+	async withoutScans<T>(run: () => Promise<T>): Promise<T> {
+		this.paused++;
+		try {
+			return await run();
+		} finally {
+			this.paused--;
+			this.scheduleRescan(0);
+		}
+	}
+
 	private async rescan() {
-		if (this.scanning) return this.scheduleRescan(100);
+		if (this.scanning || this.paused) return this.scheduleRescan(100);
 		this.scanning = true;
 		try {
 			const { files, tree } = await this.scan();
+			if (this.paused) return this.scheduleRescan(100); // may have seen a half-done operation
 			const change: ChangeSet = { added: [], modified: [], removed: [] };
 			for (const [p, m] of files) {
 				const old = this.files.get(p);

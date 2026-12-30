@@ -1,7 +1,7 @@
 /// <reference lib="webworker" />
 import init, { Compiler } from './pkg/typst_wasm.js';
 import wasmUrl from './pkg/typst_wasm_bg.wasm?url';
-import type { CompileResponse, Diagnostic, InspectHit, JumpTarget, PageGeometry, PageInfo, WorkerRequest, WorkerResponse } from './protocol';
+import type { CompileResponse, Diagnostic, InspectHit, JumpTarget, PageGeometry, PageInfo, PageSvg, WorkerRequest, WorkerResponse } from './protocol';
 import { DEVTOOLS_MODULE, DEVTOOLS_PREFIX, devtoolsModule } from './devtools-prelude';
 
 let compiler: Compiler | null = null;
@@ -11,8 +11,14 @@ const dec = new TextDecoder();
 
 /** the main file currently mapped with the devtools prefix (if any) */
 let instrumented: { main: string; outlines: boolean } | null = null;
+/** drop memoized results that the last compile didn't use */
+const CACHE_AGE = 1;
+/** free memory to have ready before the first and before each further compile */
+const BOOT_MEMORY = 128 * 1024 * 1024;
+const SPARE_MEMORY = 48 * 1024 * 1024;
 const SHIFT = DEVTOOLS_PREFIX.length; // ASCII → same in UTF-16 and UTF-8
-let lastHashes: string[] = [];
+/** hashes of the current document's pages */
+let hashes: string[] = [];
 
 /** synchronous package download (allowed in workers) */
 function fetchPackage(namespace: string, name: string, version: string): Uint8Array | null {
@@ -68,7 +74,30 @@ function fixDiag(d: Diagnostic): Diagnostic {
 	return { ...d, range: `${sl}:${sc}-${el}:${ec}` };
 }
 
-function compile(main: string, devtools: { enabled: boolean; outlines: boolean }): CompileResponse {
+/**
+ * typst-svg writes link targets without escaping `&` and `<` (only quotes), but pages are
+ * loaded as standalone images, which have to be well-formed XML.
+ */
+const fixLinks = (svg: string) =>
+	svg.replace(/href="(?!#|data:)([^"]*)"/g, (_, url: string) => {
+		const clean = url.replace(/[\x00-\x1f]/g, '').replace(/&(?!quot;)/g, '&amp;').replace(/</g, '&lt;');
+		return `href="${clean}"`;
+	});
+
+function renderPages(pages: number[]): PageSvg[] {
+	const out: PageSvg[] = [];
+	for (const page of pages) {
+		const hash = hashes[page];
+		if (hash !== undefined) out.push({ page, hash, svg: fixLinks(compiler!.svg(page) ?? '') });
+	}
+	return out;
+}
+
+function readHashes(count: number) {
+	hashes = Array.from({ length: count }, (_, i) => compiler!.page_hash(i) ?? '');
+}
+
+function compile(main: string, devtools: { enabled: boolean; outlines: boolean }, want: [number, string | null][]): CompileResponse {
 	const c = compiler!;
 	const t0 = performance.now();
 	setInstrumentation(main, devtools);
@@ -79,15 +108,11 @@ function compile(main: string, devtools: { enabled: boolean; outlines: boolean }
 		meta: PageGeometry[];
 	};
 	const diagnostics = out.diagnostics.map(fixDiag);
-	if (!out.ok) return { ok: false, diagnostics, pages: [], svgs: {}, geometry: [], ms: performance.now() - t0 };
-	const pages: PageInfo[] = [];
-	const svgs: Record<number, string> = {};
-	out.pages.forEach(([width, height], i) => {
-		const hash = c.page_hash(i) ?? String(Math.random());
-		pages.push({ width, height, hash });
-		if (lastHashes[i] !== hash) svgs[i] = c.svg(i) ?? '';
-	});
-	lastHashes = pages.map((p) => p.hash);
+	if (!out.ok) return { ok: false, diagnostics, pages: [], svgs: [], geometry: [], ms: performance.now() - t0 };
+	readHashes(out.pages.length);
+	const pages: PageInfo[] = out.pages.map(([width, height], i) => ({ width, height, hash: hashes[i] }));
+	// only the pages on screen; the client asks for others when they scroll into view
+	const svgs = renderPages(want.filter(([i, hash]) => hashes[i] !== hash).map(([i]) => i));
 	return { ok: true, diagnostics, pages, svgs, geometry: out.meta ?? [], ms: performance.now() - t0 };
 }
 
@@ -99,7 +124,7 @@ function handle(req: WorkerRequest): unknown {
 			if (req.reset) {
 				files.clear();
 				c.reset_files();
-				lastHashes = [];
+				hashes = [];
 				if (instrumented) c.map_file(DEVTOOLS_MODULE, enc.encode(devtoolsModule(instrumented.outlines)));
 			}
 			for (const p of req.removed) {
@@ -112,17 +137,18 @@ function handle(req: WorkerRequest): unknown {
 			}
 			return true;
 		case 'compile':
-			return compile(req.main, req.devtools);
+			return compile(req.main, req.devtools, req.want);
+		case 'svg':
+			return renderPages(req.pages);
 		case 'pdf': {
-			// export without instrumentation, then force a fresh render next time
+			// export without instrumentation
 			const prev = instrumented;
 			setInstrumentation(req.main, { enabled: false, outlines: false });
-			const r = JSON.parse(c.compile(req.main, undefined)) as { ok: boolean; diagnostics: Diagnostic[] };
-			if (!r.ok) throw new Error(r.diagnostics.find((d) => d.severity === 'error')?.message ?? 'compilation failed');
-			const pdf = c.pdf();
+			const r = JSON.parse(c.compile(req.main, undefined)) as { ok: boolean; diagnostics: Diagnostic[]; pages: unknown[] };
 			if (prev) setInstrumentation(prev.main, { enabled: true, outlines: prev.outlines });
-			lastHashes = [];
-			return pdf;
+			if (!r.ok) throw new Error(r.diagnostics.find((d) => d.severity === 'error')?.message ?? 'compilation failed');
+			readHashes(r.pages.length);
+			return c.pdf();
 		}
 		case 'jump': {
 			const j = JSON.parse(c.jump_from_click(req.page, req.x, req.y)) as JumpTarget | null;
@@ -175,6 +201,7 @@ function loadBaseFonts() {
 async function boot(fonts: Uint8Array[]) {
 	const [, base] = await Promise.all([init({ module_or_path: wasmUrl }), loadBaseFonts()]);
 	compiler = new Compiler(fetchPackage);
+	compiler.reserve(BOOT_MEMORY);
 	for (const f of base) if (f) compiler.add_base_font(f);
 	for (const f of fonts) {
 		try {
@@ -186,18 +213,53 @@ async function boot(fonts: Uint8Array[]) {
 	for (const p of files.keys()) mapFile(p);
 }
 
-let queue: Promise<unknown> = Promise.resolve();
-self.onmessage = (ev: MessageEvent<WorkerRequest>) => {
-	const req = ev.data;
-	queue = queue.then(async () => {
+/** queries where only the latest answer matters */
+const LATEST_ONLY = new Set<WorkerRequest['kind']>(['cursor', 'complete', 'tooltip']);
+
+const queue: WorkerRequest[] = [];
+let running = false;
+
+/** let messages that arrived during a (synchronous) compile reach the queue */
+const channel = new MessageChannel();
+let resume: (() => void) | null = null;
+channel.port1.onmessage = () => resume?.();
+const drainMessages = () =>
+	new Promise<void>((resolve) => {
+		resume = resolve;
+		channel.port2.postMessage(null);
+	});
+
+async function run() {
+	running = true;
+	for (let req = queue.shift(); req; req = queue.shift()) {
 		let msg: WorkerResponse;
 		try {
 			if (req.kind === 'init') await boot(req.fonts);
-			msg = { id: req.id, ok: true, result: handle(req) };
+			const { kind } = req;
+			const superseded = LATEST_ONLY.has(kind) && queue.some((r) => r.kind === kind);
+			msg = { id: req.id, ok: true, result: superseded ? null : handle(req) };
 		} catch (e) {
-			msg = { id: req.id, ok: false, error: String((e as Error)?.message ?? e) };
+			// after a wasm trap (panic, stack overflow, out of memory) the instance is broken
+			const fatal = e instanceof WebAssembly.RuntimeError || e instanceof RangeError;
+			msg = { id: req.id, ok: false, error: String((e as Error)?.message ?? e), fatal };
 		}
 		const r = (msg as { result?: unknown }).result;
 		(self as unknown as Worker).postMessage(msg, r instanceof Uint8Array ? [r.buffer] : []);
-	});
+		if (msg.ok && (req.kind === 'compile' || req.kind === 'pdf')) {
+			// after replying, so that it doesn't delay the preview
+			try {
+				compiler!.evict(CACHE_AGE);
+				compiler!.reserve(SPARE_MEMORY);
+			} catch (e) {
+				console.error('cache cleanup failed', e); // the next request reports the broken instance
+			}
+		}
+		await drainMessages();
+	}
+	running = false;
+}
+
+self.onmessage = (ev: MessageEvent<WorkerRequest>) => {
+	queue.push(ev.data);
+	if (!running) void run();
 };

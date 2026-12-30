@@ -1,14 +1,8 @@
 <script lang="ts">
 	import { app } from '$lib/state/app.svelte';
 
-	let tick = $state(0);
-	// re-read buffers periodically while visible (buffers are a plain Map)
-	$effect(() => {
-		const t = setInterval(() => tick++, 800);
-		return () => clearInterval(t);
-	});
 	const headings = $derived.by(() => {
-		void tick;
+		void app.textVersion; // buffers aren't reactive
 		const path = app.activePath?.endsWith('.typ') ? app.activePath : app.mainPath;
 		const text = path ? app.buffers.get(path) : undefined;
 		if (!path || !text) return [];

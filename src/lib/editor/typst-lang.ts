@@ -27,6 +27,7 @@ import {
 	typstLezerListKeymap,
 	typstTags,
 } from 'codemirror-lang-typst/lezer';
+import { IncrementalTypstParser } from './incremental-parser';
 
 // ---------------------------------------------------------------------------
 // Extra highlighting: colour everything inside an equation as math.
@@ -81,12 +82,14 @@ const typstData = defineLanguageFacet({
 	indentOnInput: /^\s*(?:[)\]}]|\|])$/,
 });
 
-const parser = new TypstLezerParser(
-	languageDataProp.add((type) => (type.isTop ? typstData : undefined)),
-	typstLezerHighlighting,
-	mathHighlighting,
-	typstLezerIndentation,
-	typstLezerFolding,
+const parser = new IncrementalTypstParser(
+	new TypstLezerParser(
+		languageDataProp.add((type) => (type.isTop ? typstData : undefined)),
+		typstLezerHighlighting,
+		mathHighlighting,
+		typstLezerIndentation,
+		typstLezerFolding,
+	),
 );
 
 export const typstLanguage = new Language(typstData, parser, [], 'typst');
